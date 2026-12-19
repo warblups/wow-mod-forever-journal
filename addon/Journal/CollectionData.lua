@@ -27,8 +27,14 @@ J.SOURCE = {
 	{ bit = 0x040, name = "Container" },
 	{ bit = 0x080, name = "Fishing" },
 	{ bit = 0x100, name = "World Event" },
+	{ bit = 0x400, name = "Coin Shop" },
+	{ bit = 0x800, name = "Black Market" },
+	{ bit = 0x1000, name = "Guild Vendor" },
 	{ bit = 0x200, name = "Other" },
 }
+
+-- mod-boss-coins' coin (Tarnished Undermine Real): what the launcher's shop takes.
+J.BOSS_COIN = 90410
 
 local band = bit.band
 
@@ -99,6 +105,8 @@ end
 
 local owned = { mounts = {}, pets = {}, toys = {} }
 local ownedToysAt = nil
+-- Dates what is owned (below, with the Newest / Oldest sort).
+local stampOwned
 
 -- Mounts and pets: spell -> companion index (and creature), read from the client.
 local function readCompanions()
@@ -157,14 +165,100 @@ function J.RefreshToys(done)
 			-- "<item>,<in bags>"; a server without the second field only counted the bags and bank.
 			for _, r in ipairs(result.rows) do have[r[1]] = r[2] == nil and 1 or r[2] end
 			owned.toys = have
+			stampOwned("toys")
 			J.Fire("COLLECTION_OWNED", "toys")
 		end
 		if done then done() end
 	end)
 end
 
+-----------------------------------------
+-- when each one was first had, for the Newest / Oldest sort
+
+-- Neither the client nor the server keeps a date (accountwide_mounts is account and spell, a toy is
+-- an item in the bags), so the journal notes the first time it sees each one: os time, or 0 for
+-- one that was there before it kept count. Mounts and pets are the account's (the realm shares
+-- them), so per realm in JournalDB; toys sit in one character's bags, so per character.
+local function stamps(kind)
+	local root
+	if kind == "toys" then
+		JournalCharDB.acquired = JournalCharDB.acquired or {}
+		root = JournalCharDB.acquired
+	else
+		JournalDB.acquired = JournalDB.acquired or {}
+		local realm = GetRealmName() or "?"
+		JournalDB.acquired[realm] = JournalDB.acquired[realm] or {}
+		root = JournalDB.acquired[realm]
+	end
+	local s = root[kind]
+	if not s then
+		s = { at = {}, characters = {} }
+		root[kind] = s
+	end
+	return s
+end
+
+-- The first-acquired time of one this character has, or nil when the journal hasn't noted it yet.
+function J.AcquiredAt(kind, e)
+	return stamps(kind).at[e.id]
+end
+
+-- Until a few seconds after login the companion list can still be filling in, and a pass over a
+-- short list would date the rest as new.
+local stampsReady = false
+
+-- Notes a time for each one owned that has none. A character's first pass dates what it has as 0,
+-- as LearnedAlert's first scan does: so an alt with two mounts, the first to log in, can't leave
+-- the main's fifty to be dated today. Anything the character turns up later is new, even one it
+-- was gifted while logged out.
+stampOwned = function (kind, ids)
+	local s = stamps(kind)
+	local me = UnitName("player") or "?"
+	local first = not s.characters[me]
+	local now = time()
+	for id in pairs(ids or owned[kind]) do
+		if s.at[id] == nil then s.at[id] = first and 0 or now end
+	end
+	s.characters[me] = true
+end
+
+-- A toy that lands in the bags is dated on the spot, without asking the server: the bags against
+-- the toy catalog (kept across sessions). Only once the server's list has given this character its
+-- first pass, or every toy it carries today would be dated now.
+local function stampToysInBags()
+	local s = stamps("toys")
+	if not s.characters[UnitName("player") or "?"] or not GetContainerItemID then return end
+	J.LoadCatalog("toys", function (catalog)
+		if not catalog then return end
+		local found
+		for bag = 0, NUM_BAG_SLOTS do
+			for slot = 1, GetContainerNumSlots(bag) do
+				local item = GetContainerItemID(bag, slot)
+				if item and catalog.byId[item] and s.at[item] == nil then
+					found = found or {}
+					found[item] = true
+				end
+			end
+		end
+		if found then stampOwned("toys", found) end
+	end)
+end
+
+J.On("LOGIN", function ()
+	J.After(5, function ()
+		stampsReady = true
+		readCompanions()
+		stampOwned("mounts")
+		stampOwned("pets")
+	end)
+end)
+
 J.On("COMPANIONS", function ()
 	readCompanions()
+	if stampsReady then
+		stampOwned("mounts")
+		stampOwned("pets")
+	end
 	J.Fire("COLLECTION_OWNED", "mounts")
 	J.Fire("COLLECTION_OWNED", "pets")
 end)
@@ -172,12 +266,15 @@ end)
 J.On("BAGS", function ()
 	ownedToysAt = nil
 	if J.frame:IsShown() and J.view.section == "toys" then J.RefreshToys() end
+	if J.Has(J.HELLO_COLLECTIONS) then stampToysInBags() end
 end)
 
 -----------------------------------------
 -- filters, kept per character and kind
 
-local DEFAULT_FILTERS = { collected = true, missing = true, usable = false, hideLocked = false, sources = {} }
+-- unobtainable: also list what nothing on the realm gives yet (whatever the character has always shows).
+-- sort: nil (by name), "newest" or "oldest" (by when first had).
+local DEFAULT_FILTERS = { collected = true, missing = true, usable = false, hideLocked = false, unobtainable = false, sources = {} }
 
 function J.Filters(kind)
 	JournalCharDB.collectionFilters = JournalCharDB.collectionFilters or {}
@@ -220,18 +317,48 @@ function J.EntryLocked(e)
 	return J.Has(J.HELLO_PROGRESSION) and (e.reqState or 0) > (J.state or 18)
 end
 
+-- Mounts and pets the character has that the catalog leaves out (nothing on the realm gives
+-- them: a promotion like Gurky, with Journal.Collections.ShowUnobtainable off) are listed all the
+-- same, marked unobtainable: whatever the character owns shows.
+local function withOwned(kind, catalog)
+	local have = owned[kind]
+	if not have or not next(have) then return catalog.list end
+	catalog.extras = catalog.extras or {}
+	local list
+	for spell, c in pairs(have) do
+		if not catalog.byId[spell] then
+			local e = catalog.extras[spell]
+			if not e then
+				e = { id = spell, creature = c.creature or 0, item = 0, quality = 1, flags = J.ENTRY.UNOBTAINABLE,
+					classMask = 0, sources = 0, reqState = 0, extra = true }
+				catalog.extras[spell] = e
+			end
+			if not list then
+				list = {}
+				for i, x in ipairs(catalog.list) do list[i] = x end
+			end
+			table.insert(list, e)
+		end
+	end
+	return list or catalog.list
+end
+
 -- The catalog's entries the filters and the search text let through, collected ones first,
--- then by name. Entries the client can't name (spells it doesn't have) are left out.
+-- then by name (or by when they were first had, as the filter menu's Sort by asks). Entries the
+-- client can't name (spells it doesn't have) are left out.
 function J.FilteredEntries(kind, catalog, text)
 	local f = J.Filters(kind)
 	local anySource = next(f.sources) ~= nil
 	local out, total, have = {}, 0, 0
 	text = text and text ~= "" and text:lower() or nil
-	for _, e in ipairs(catalog.list) do
+	for _, e in ipairs(withOwned(kind, catalog)) do
 		local name = J.EntryName(kind, e)
-		if name or kind == "toys" then
+		local mine = J.Owned(kind, e)
+		-- Nothing gives it and the character hasn't got it: left out of the list and the count
+		-- unless asked for, so a new player sees what they can go and get.
+		local hidden = not mine and not f.unobtainable and band(e.flags, J.ENTRY.UNOBTAINABLE) ~= 0
+		if (name or kind == "toys") and not hidden then
 			total = total + 1
-			local mine = J.Owned(kind, e)
 			if mine then have = have + 1 end
 			local ok = (mine and f.collected) or (not mine and f.missing)
 			if ok and f.usable and not J.Usable(e) then ok = false end
@@ -255,8 +382,20 @@ function J.FilteredEntries(kind, catalog, text)
 			end
 		end
 	end
+	-- Newest / Oldest: the collected ones by when they were first had, the rest by name after them.
+	-- One owned but not dated yet (the first seconds after login) counts as newest; the ones from
+	-- before the journal kept count (0) are the oldest, by name among themselves.
+	local at = (f.sort == "newest" or f.sort == "oldest") and stamps(kind).at
+	local newest = f.sort == "newest"
 	table.sort(out, function (a, b)
 		if a.mine ~= b.mine then return a.mine end
+		if at and a.mine then
+			local ta, tb = at[a.id] or math.huge, at[b.id] or math.huge
+			if ta ~= tb then
+				if newest then return ta > tb end
+				return ta < tb
+			end
+		end
 		if a.sortName ~= b.sortName then return a.sortName < b.sortName end
 		return a.id < b.id
 	end)
@@ -280,13 +419,14 @@ local function buildSources(rows)
 			s.creature, s.chance, s.instance, s.boss, s.reqState, s.placed, s.rare = r[3], r[4], r[5], r[6], r[7], r[8] == 1, r[9] == 1
 			s.name, s.where = Unescape(tostring(r[10])), Unescape(tostring(r[11] or "-"))
 			s.variant, s.tabs = r[12] ~= 255 and r[12] or nil, Unescape(tostring(r[13] or "-"))
+			s.base = r[14]
 		elseif kind == "G" then
 			s.object, s.chance, s.instance, s.boss, s.reqState, s.placed = r[3], r[4], r[5], r[6], r[7], r[8] == 1
 			s.name, s.where = Unescape(tostring(r[9])), Unescape(tostring(r[10] or "-"))
 			s.variant, s.tabs = r[11] ~= 255 and r[11] or nil, Unescape(tostring(r[12] or "-"))
 		elseif kind == "P" then
 			s.creature, s.chance, s.reqState, s.placed = r[3], r[4], r[5], r[6] == 1
-			s.name, s.where = Unescape(tostring(r[7])), Unescape(tostring(r[8] or "-"))
+			s.name, s.where, s.base = Unescape(tostring(r[7])), Unescape(tostring(r[8] or "-")), r[9]
 		elseif kind == "F" then
 			s.area, s.chance, s.reqState, s.name = r[3], r[4], r[5], Unescape(tostring(r[6]))
 		elseif kind == "I" then
@@ -302,6 +442,14 @@ local function buildSources(rows)
 		elseif kind == "T" then
 			s.class, s.level, s.copper, s.reqState, s.placed, s.trainers = r[3], r[4], r[5], r[6], r[7] == 1, r[8]
 			s.name, s.where = Unescape(tostring(r[9])), Unescape(tostring(r[10] or "-"))
+		elseif kind == "S" then
+			s.offer, s.coins, s.reqState = r[3], r[4], r[5]
+		elseif kind == "B" then
+			s.template, s.copper, s.reqState, s.placed = r[3], r[4], r[5], r[6] == 1
+			s.name, s.where, s.seller = Unescape(tostring(r[7])), Unescape(tostring(r[8] or "-")), Unescape(tostring(r[9] or "-"))
+		elseif kind == "U" then
+			s.guildLevel, s.rank, s.copper, s.faction, s.reqState, s.placed, s.vendors = r[3], r[4], r[5], r[6], r[7], r[8] == 1, r[9]
+			s.name, s.where = Unescape(tostring(r[10])), Unescape(tostring(r[11] or "-"))
 		elseif kind == "N" then
 			s.text = Unescape(tostring(r[3]))
 		elseif kind == "+" then
@@ -315,11 +463,31 @@ end
 
 -- Calls done(sources) with the entry's sources, in the server's order.
 function J.LoadSources(kind, e, done)
+	-- One the catalog left out has nothing for the server to tell.
+	if e.extra then done({}) return end
 	local key = kind .. ":" .. e.id
 	if sources[key] then done(sources[key]) return end
 	J.Request("W", { J.KINDS[kind].letter, tostring(e.id) }, function (result)
 		if result then sources[key] = buildSources(result.rows) end
 		done(sources[key])
+	end)
+end
+
+-- What changes by the minute for an entry sold in the coin shop or at the Black Market: done(live)
+-- with { coins = wallet (nil without a shop), bags = coins in the bags, bid = copper, bids,
+-- left = seconds } (bid nil when it isn't up for bid), or done(nil). Never cached.
+function J.LoadLive(kind, e, done)
+	if not J.Has(J.HELLO_LIVE) or e.extra then done(nil) return end
+	J.Request("T", { J.KINDS[kind].letter, tostring(e.id) }, function (result)
+		if not result then done(nil) return end
+		local coins, bid = tonumber(result[1]) or -1, tonumber(result[3]) or 0
+		done({
+			coins = coins >= 0 and coins or nil,
+			bags = tonumber(result[2]) or 0,
+			bid = bid > 0 and bid or nil,
+			bids = tonumber(result[4]) or 0,
+			left = tonumber(result[5]) or 0,
+		})
 	end)
 end
 

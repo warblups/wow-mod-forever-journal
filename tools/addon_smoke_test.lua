@@ -102,6 +102,7 @@ function methods:SetVerticalScroll(v) self.__vscroll = v end
 -- A slider runs OnValueChanged on every SetValue, from code or the mouse.
 function methods:SetValue(v) self.__value = v; if self.__scripts.OnValueChanged then self.__scripts.OnValueChanged(self, v) end end
 function methods:GetValue() return rawget(self, "__value") or 0 end
+function methods:SetBackdrop(b) self.__backdrop = b end
 -- A texture path "loads" unless it names something the test says is missing.
 function methods:SetTexture(path) self.__texture = path; return not (type(path) == "string" and path:find("MISSING")) and 1 or nil end
 function methods:GetTexture() return self.__texture end
@@ -118,7 +119,10 @@ function methods:ClearFocus() self.__focus = nil end
 -- Model frames: a creature shows (GetModel names a file) only once the client has it cached.
 local cachedCreatures = { [308] = true, [7385] = true, [639] = true }
 local creatureRecordsSent = {}
-function methods:SetCreature(entry) self.__creature = entry end
+function methods:SetModelScale(scale) self.__scale = scale end
+function methods:SetPosition(depth, x, y) self.__x, self.__y = x, y end
+function methods:SetFacing(facing) self.__facing = facing end
+function methods:SetCreature(entry) self.__scaleAtLoad = self.__scale; self.__creature = entry end
 function methods:ClearModel() self.__creature = nil end
 function methods:GetModel()
 	local c = rawget(self, "__creature")
@@ -141,7 +145,9 @@ function CreateFrame(kind, name, parent, template)
 end
 
 function InCombatLockdown() return false end
-function PlaySound() end
+local played
+function PlaySound(name) played = name end
+function GetMoney() return 300000 end
 local modified = {}
 function IsModifiedClick(what) return modified[what] or false end
 function IsShiftKeyDown() return modified.SHIFT or false end
@@ -154,6 +160,7 @@ local lastMenu
 function EasyMenu(items) lastMenu = items end
 function CloseDropDownMenus() end
 function UnitName() return "Tester" end
+function GetRealmName() return "Evermore" end
 function UnitRace() return "Human", "Human" end
 function UnitClass() return "Warrior", "WARRIOR" end
 function UnitSex() return 2 end
@@ -161,7 +168,10 @@ function GetLocale() return "enUS" end
 local inInstance = false
 function IsInInstance() return inInstance end
 function GetItemIcon() return "Interface\\Icons\\X" end
-function GetCursorPosition() return 0, 0 end
+local cursorX, buttonsDown = 0, {}
+function GetCursorPosition() return cursorX, 0 end
+function IsMouseButtonDown(button) return buttonsDown[button] end
+function time() return math.floor(now or 0) end
 function GetQuestDifficultyColor() return { r = 1, g = 1, b = 0 } end
 function PanelTemplates_TabResize() end
 function PanelTemplates_SelectTab(t) t.__selected = true end
@@ -201,6 +211,9 @@ function GetCompanionInfo(kind, i) return table.unpack(companions[kind][i]) end
 local called
 function CallCompanion(kind, i) called = kind .. ":" .. i; companions[kind][i][5] = true end
 function DismissCompanion(kind) called = "dismiss:" .. kind end
+local picked
+function PickupCompanion(kind, i) picked = kind .. ":" .. i end
+function PickupItem(id) picked = "item:" .. id end
 function IsMounted() return false end
 -- Orb of Deception (1973) is a trinket, not worn.
 function IsEquippableItem(id) return id == 1973 end
@@ -233,6 +246,7 @@ local function chatShown(pattern)
 	return false
 end
 GameFontHighlightSmall, GameFontNormal, GameFontHighlight = {}, {}, {}
+function GameFontNormal:GetFont() return "Fonts\\FRIZQT__.TTF", 12 end
 SlashCmdList, UISpecialFrames = {}, {}
 
 -- The scan tooltip: spell descriptions come back as gold lines, like the real one.
@@ -272,7 +286,7 @@ end
 if os.getenv("DRAGON") == "1" then
 	DragonUI_NineSlice = { GetLayout = function () return {} end, ApplyLayout = function () end }
 	DragonUI = {
-		_dir = "Interface\\AddOns\\DragonUI\\Textures\\", atlasinfo = {},
+		_dir = "Interface\\AddOns\\DragonUI\\Textures\\", atlasinfo = {}, Fonts = { PRIMARY = "Fonts\\FRIZQT__.TTF" },
 		SafeSetAtlas = function () return true end, SkinRedButton = function () end,
 		-- ReskinTab sizes the tab to its label, as DragonUI's does; its PanelTemplates_TabResize
 		-- hook then calls the tab's _duiRelayout.
@@ -320,7 +334,8 @@ function GetInventoryItemID(_, slot) return worn[slot] end
 -- 7777 and 8888 have no description in the client: the server writes one.
 local spellNames = { [5145] = "Arcane Explosion", [6432] = "Smite Stomp", [9999] = "Hidden Trigger", [6603] = "Attack",
 	[7777] = "Berserk", [8888] = "Shadow Prison", [7778] = "Hard Enrage", [7779] = "Blank Mechanic",
-	[470] = "Black Stallion", [458] = "Brown Horse", [32244] = "Blue Wind Rider", [10673] = "Bombay Cat", [10674] = "Cornish Rex Cat" }
+	[470] = "Black Stallion", [458] = "Brown Horse", [32244] = "Blue Wind Rider", [10673] = "Bombay Cat", [10674] = "Cornish Rex Cat",
+	[27241] = "Gurky", [90615] = "Twilight Witch's Sweeper" }
 function GetSpellInfo(id) return spellNames[id], nil, "Interface\\Icons\\S" end
 function GetSpellLink(id) return "|Hspell:" .. id .. "|h[" .. tostring(spellNames[id]) .. "]|h" end
 
@@ -328,9 +343,16 @@ function GetSpellLink(id) return "|Hspell:" .. id .. "|h[" .. tostring(spellName
 -- events and the fake server
 
 local outbox = {}
+-- mod-pet-loot's auto-summon pick: the Pets tab asks it under its own prefix.
+local petLoot = { outbox = {}, sent = {}, pick = 0, online = true }
 function SendAddonMessage(prefix, msg, channel)
-	assert(prefix == "JNL" and channel == "WHISPER", "bad addon message")
+	assert(channel == "WHISPER", "bad addon message")
 	assert(#prefix + 1 + #msg <= 254, "addon message too long")
+	if prefix == "PETLOOT" then
+		table.insert(petLoot.outbox, msg)
+		return
+	end
+	assert(prefix == "JNL", "bad addon message prefix: " .. tostring(prefix))
 	table.insert(outbox, msg)
 end
 
@@ -382,7 +404,7 @@ local function serve(msg)
 	print("  -> " .. msg)
 	if cmd == "HELLO" then
 		assert(args[4] == "1", "HELLO without the addon's features: " .. msg)
-		reply("HELLO:" .. req .. ":2:1535:4242:3")
+		reply("HELLO:" .. req .. ":2:3583:4242:3")
 	elseif cmd == "D" then
 		list("D", req, "3", {
 			"I,6,36,0,0,15,25,19,6,Deadmines,Westfall",
@@ -473,7 +495,8 @@ local function serve(msg)
 	elseif cmd == "C" then
 		local rows = {
 			M = { "458,284,5656,1,1,0,1,0", "470,308,2411,1,1,0,1,0", "32244,22720,25475,3,6,0,1,8",
-				"99999,1,1,1,0,0,1,0" }, -- 99999: a spell the client doesn't have
+				"99999,1,1,1,0,0,1,0", -- 99999: a spell the client doesn't have
+				"90615,1,90615,4,20,0,0,0" }, -- nothing gives it (unobtainable): hidden unless asked for
 			P = { "10673,7385,8485,1,0,0,1,0", "10674,7384,8486,1,0,0,3,0" },
 			T = { "1973,0,1973,3,0,0,2,0", "13379,0,13379,3,0,0,2,0" },
 		}
@@ -481,12 +504,16 @@ local function serve(msg)
 	elseif cmd == "W" then
 		list("W", req, args[3] .. ":" .. args[4] .. ":3", {
 			"V,0,384,1000000,0,0,-,0,1,Katie Hunter,Elwynn Forest,-",
-			"D,1,639,150,6,6,0,1,0,Edwin VanCleef,The Deadmines,0,-",
+			"D,1,30639,150,6,6,0,1,0,Edwin VanCleef,The Deadmines,0,-,639",
 			"D,8,15954,100,159,3,0,1,0,Noth the Plaguebringer,Naxxramas,101,40 Player",
 			"Q,2,166,22,9,1,1,The Defias Brotherhood,Gryan Stoutmantle,Westfall",
 			"A,3,1234", "C,4,9999,202,250,Engineering,0,0,0", "T,5,2,20,0,0,1,12,Lord Grayson,Stormwind City",
-			"N,6,Ask a GM%2C nicely.", "+,7,V,3",
+			"N,6,Ask a GM%2C nicely.", "S,7,222,180,0", "B,8,5,60000000,0,1,Mister Chu,Booty Bay,Landro Longshot",
+			"U,9,20,7,10000000,1,0,1,4,Mirabel Ashford,Stormwind City", "+,10,V,3",
 		})
+	elseif cmd == "T" then
+		-- 34 coins in the wallet, 5 in the bags; up for bid at 6,500g after 2 bids, 5h left.
+		reply("T:" .. req .. ":34:5:65000000:2:18000")
 	elseif cmd == "G" then
 		-- Westfall is where the tester stands; Hellfire Peninsula is past their era (3).
 		list("G", req, "5:40", {
@@ -559,6 +586,15 @@ local function tick(seconds)
 			end
 		end
 		while #outbox > 0 do serve(table.remove(outbox, 1)) end
+		while #petLoot.outbox > 0 do
+			local msg = table.remove(petLoot.outbox, 1)
+			table.insert(petLoot.sent, msg)
+			if petLoot.online then
+				local spell = msg:match("^S:(%d+)$")
+				if spell then petLoot.pick = tonumber(spell) end
+				fire("CHAT_MSG_ADDON", "PETLOOT", "A:" .. petLoot.pick, "WHISPER", "Tester")
+			end
+		end
 	end
 end
 
@@ -844,7 +880,7 @@ step("mounts tab: catalog, collected first, owned count", function ()
 	SlashCmdList.JOURNALMOUNTS()
 	tick(1)
 	assert(J.view.section == "mounts", "/mounts didn't open the Mounts tab")
-	assert(counts.C == 1 and sent[#sent - 0]:match("^[COW]"), "catalog not asked")
+	assert(counts.C == 1 and sent[#sent - 0]:match("^[COWT]"), "catalog not asked")
 	assert(textShown("Collected: |cffffffff1|r / 3"), "collected count wrong (the unknown spell must not count)")
 	assert(textShown("^Black Stallion$") and textShown("^Brown Horse$") and textShown("^Blue Wind Rider$"), "mount rows missing")
 	assert(textShown("Progression stage 8"), "era lock on the wind rider missing")
@@ -869,6 +905,13 @@ step("mount sources: cost, boss link, quest, achievement, trainer, note, more", 
 	assert(textShown("Trainer: Paladin trainers") or textShown("Trainer: "), "trainer source missing")
 	assert(textShown("Ask a GM, nicely."), "note missing")
 	assert(textShown("and 3 more vendors"), "more row missing")
+	assert(textShown("Coin Shop: 180"), "coin shop source missing")
+	assert(textShown("you have 34 %(%+5 in your bags%)"), "coins in hand not filled in from T: " .. tostring(sent[#sent]))
+	assert(textShown("Black Market: Mister Chu") and textShown("Up for bid now: 6500"), "Black Market source or its auction missing")
+	assert(textShown("Guild Vendor: Mirabel Ashford") and textShown("guild level 20, Exalted with your guild"),
+		"guild vendor source missing")
+	assert(textShown("%(about 1 in 67 kills%)"), "drop chance not put in plain words")
+	assert(counts.T and counts.T >= 1, "live coin shop / auction info not asked")
 	local vendor = find(function (f) return f.__kind == "Button" and rawget(f, "source") and f.source.kind == "V" and f:IsVisible() end)
 	vendor.__scripts.OnClick(vendor)
 	tick(0.5)
@@ -901,6 +944,9 @@ step("mounts: summon, filters, search", function ()
 	assert(model.lockLayer and model.lockLayer:IsVisible(), "no padlock on an uncollected mount")
 	assert(model.lockLayer:GetFrameLevel() > model:GetFrameLevel(), "padlock under the model")
 	assert(not buttonShown("Summon"), "Summon offered for an uncollected mount")
+	picked = nil
+	horse.__scripts.OnDragStart(horse)
+	assert(picked == nil, "dragging an uncollected mount picked something up")
 	-- SetCreature never queries a creature the client lacks: the addon asks the server for it.
 	tick(1)
 	assert(creatureRecordsSent[284] == 1, "the uncached creature's record wasn't asked for")
@@ -910,6 +956,42 @@ step("mounts: summon, filters, search", function ()
 	stallion.__scripts.OnClick(stallion)
 	tick(0.2)
 	assert(model.__creature == 308 and not model.lockLayer:IsVisible() and model.__ambient == 0.7, "back on a collected one: still locked")
+	-- The view: remembered per creature, and every load starts from neutral.
+	assert(JournalDB.modelViews == ModelViewLib.views, "views aren't saved with the journal")
+	assert(model.__scale == 1, "an untouched mount isn't at the default view")
+	model.__scripts.OnMouseWheel(model, -1)
+	local zoomed = model.__scale
+	assert(zoomed < 1, "the wheel didn't zoom out")
+	horse.__scripts.OnClick(horse)
+	tick(0.2)
+	assert(model.__creature == 284 and model.__scaleAtLoad == 1 and model.__scale == 1, "the next mount didn't load from neutral")
+	stallion.__scripts.OnClick(stallion)
+	tick(0.2)
+	assert(model.__creature == 308 and model.__scaleAtLoad == 1 and model.__scale == zoomed, "the view didn't come back")
+	model.__scripts.OnMouseDown(model, "MiddleButton")
+	assert(model.__scale == 1 and not ModelViewLib.views[308], "a middle click didn't reset it")
+	-- Closed window, an event refreshes the page: nothing loads, and the next show does.
+	model.__scripts.OnMouseWheel(model, -1)
+	model.__scripts.OnHide(model)
+	model.__shown = false
+	model.__creature = nil
+	J.ShowCreature(model, 308)
+	assert(model.__creature == nil and not model.shownEntry, "a hidden model loaded")
+	model.__shown = true
+	J.ShowCreature(model, 308)
+	assert(model.__creature == 308 and model.__scaleAtLoad == 1 and model.__scale == zoomed, "showing it again lost the view")
+	model.__scripts.OnMouseDown(model, "MiddleButton")
+	-- Dragged to an action bar: the companion, as the stock Mounts tab hands it over.
+	stallion.__scripts.OnDragStart(stallion)
+	assert(picked == "MOUNT:1", "dragging a collected mount didn't pick it up: " .. tostring(picked))
+	-- The selected one's big icon in the detail pane drags the same way.
+	local iconDrag = find(function (f)
+		return f.__kind == "Button" and f:GetParent() == model:GetParent() and f.__scripts.OnDragStart and f:IsVisible()
+	end)
+	assert(iconDrag, "the detail pane's icon can't be dragged")
+	picked = nil
+	iconDrag.__scripts.OnDragStart(iconDrag)
+	assert(picked == "MOUNT:1", "dragging the detail icon didn't pick the mount up: " .. tostring(picked))
 	local f = J.Filters("mounts")
 	f.collected = false
 	J.Fire("COLLECTION_FILTER", "mounts")
@@ -923,6 +1005,100 @@ step("mounts: summon, filters, search", function ()
 	f.mountType = nil
 	J.Fire("COLLECTION_FILTER", "mounts")
 	tick(0.5)
+	-- What nothing gives is left out (and out of the count) until asked for.
+	assert(not textShown("^Twilight Witch's Sweeper$") and textShown("Collected: |cffffffff1|r / 3"),
+		"an unobtainable mount listed by default")
+	f.unobtainable = true
+	J.Fire("COLLECTION_FILTER", "mounts")
+	tick(0.5)
+	assert(textShown("^Twilight Witch's Sweeper$") and textShown("Collected: |cffffffff1|r / 4"), "Show unobtainable")
+	f.unobtainable = false
+	J.Fire("COLLECTION_FILTER", "mounts")
+	tick(0.5)
+end)
+
+step("goal tracker: set, where to go, kills, collected", function ()
+	J.OpenSection("mounts")
+	tick(0.5)
+	local horse = find(function (f) return f.__kind == "Button" and type(rawget(f, "entry")) == "table" and f.entry.id == 458 and f:IsVisible() end)
+	horse.__scripts.OnClick(horse)
+	tick(0.2)
+	local set = buttonShown("Set as goal")
+	assert(set, "no Set as goal button on an uncollected mount")
+	assert(set:GetFrameLevel() > set:GetParent():GetFrameLevel() + 1, "Set as goal under the model")
+	set.__scripts.OnClick(set)
+	tick(1)
+	assert(JournalCharDB.goal and JournalCharDB.goal.id == 458, "goal not saved")
+	assert(buttonShown("Stop tracking"), "button doesn't offer to stop tracking")
+	assert(JournalGoalTracker and JournalGoalTracker:IsVisible(), "tracker not shown")
+	assert(textShown("^Goal: mount$") and textShown("Vendor: Katie Hunter"), "tracker doesn't say where to go")
+	assert(textShown("Gold: 30"), "tracker has no gold progress for a vendor")
+	-- Kills of a creature that drops it count (a party kill of Edwin VanCleef, 639 = 0x00027F).
+	fire("COMBAT_LOG_EVENT_UNFILTERED", 0, "PARTY_KILL", "0x0000000000000001", "Tester", 0x511, "0xF13000027F000042", "Edwin VanCleef", 0xa48)
+	fire("COMBAT_LOG_EVENT_UNFILTERED", 0, "PARTY_KILL", "0x0000000000000009", "Stranger", 0x548, "0xF13000027F000043", "Edwin VanCleef", 0xa48)
+	assert(JournalCharDB.goal.kills == 1, "kill count wrong: " .. tostring(JournalCharDB.goal.kills))
+	-- Clicking the tracker opens the journal on it, whatever the search box holds.
+	JournalFrame:Hide()
+	JournalGoalTracker.__scripts.OnClick(JournalGoalTracker, "LeftButton")
+	tick(0.5)
+	assert(JournalFrame:IsShown() and J.view.section == "mounts", "tracker click didn't open the Mounts tab")
+	-- Learning it ends the goal.
+	table.insert(companions.MOUNT, { 284, "Brown Horse", 458, "Interface\\Icons\\M", false })
+	fire("COMPANION_LEARNED")
+	tick(1)
+	assert(JournalCharDB.goal == nil, "goal not cleared once collected")
+	assert(not JournalGoalTracker:IsVisible(), "tracker still up")
+	assert(played == "LEVELUPSOUND", "no cheer")
+	table.remove(companions.MOUNT)
+	fire("COMPANION_LEARNED")
+	tick(1)
+end)
+
+step("mounts: sort by newest and oldest, open on a new one", function ()
+	-- The Black Stallion was there at login (dated 0); the Brown Horse is learned now.
+	local at = JournalDB.acquired and JournalDB.acquired.Evermore and JournalDB.acquired.Evermore.mounts
+	assert(at and at.at[470] == 0, "a mount had at login isn't dated as before the count")
+	tick(5)
+	table.insert(companions.MOUNT, { 284, "Brown Horse", 458, "Interface\\Icons\\M", false })
+	fire("COMPANION_LEARNED")
+	tick(1)
+	assert((at.at[458] or 0) > 0, "a mount learned while playing isn't dated")
+	local catalog
+	J.LoadCatalog("mounts", function (c) catalog = c end)
+	local f = J.Filters("mounts")
+	local function first() return (J.FilteredEntries("mounts", catalog, ""))[1].id end
+	assert(first() == 470, "by name: Black Stallion first")
+	f.sort = "newest"
+	assert(first() == 458, "newest first: the Brown Horse should lead")
+	f.sort = "oldest"
+	assert(first() == 470, "oldest first: the Black Stallion should lead")
+	local list = J.FilteredEntries("mounts", catalog, "")
+	assert(not list[#list].mine, "an uncollected one sorted above a collected one")
+	f.sort = nil
+	-- The sort is offered in the Filter menu.
+	local filter = buttonShown("Filter")
+	filter.__scripts.OnClick(filter)
+	local offered = {}
+	for _, item in ipairs(lastMenu or {}) do offered[item.text] = item end
+	assert(offered["Sort by"] and offered["Newest first"] and offered["Oldest first"], "no Sort by in the Filter menu")
+	offered["Newest first"].func()
+	assert(f.sort == "newest", "picking Newest first didn't set the sort")
+	f.sort = nil
+	-- LearnedAlert's toast: the journal opens on it, scrolled to it, past a filter that hid it.
+	JournalFrame:Hide()
+	f.collected = false
+	local scroll = find(function (x) return x.__kind == "ScrollFrame" and (x.__name or ""):find("CollectionScroll") end)
+	scroll.__offset = 3
+	assert(Journal.ShowCollection("MOUNT", 458), "ShowCollection refused")
+	tick(0.5)
+	assert(JournalFrame:IsShown() and J.view.section == "mounts", "the toast didn't open the Mounts tab")
+	assert(f.collected, "the collected filter still hides the new mount")
+	assert(JournalCharDB.collectionSelected.mounts == 458, "the new mount isn't selected")
+	assert(textShown("^Brown Horse$") and FauxScrollFrame_GetOffset(scroll) == 0, "the list wasn't scrolled to it")
+	assert(not Journal.ShowCollection("nothing", 1), "an unknown kind was accepted")
+	table.remove(companions.MOUNT)
+	fire("COMPANION_LEARNED")
+	tick(1)
 end)
 
 if DragonUI then
@@ -987,6 +1163,30 @@ step("pets and toys tabs", function ()
 	tick(1)
 	assert(textShown("^Bombay Cat$") and textShown("^Cornish Rex Cat$"), "pet rows missing")
 	assert(textShown("Collected: |cffffffff1|r / 2"), "pet count wrong")
+	-- Auto-summon: the box shows once mod-pet-loot answers, and ticking it picks the pet.
+	local function autoBox()
+		return find(function (f) return f.__kind == "CheckButton" and rawget(f, "label") and f.label.__text == "Auto-summon" and f:IsVisible() end)
+	end
+	local box = autoBox()
+	assert(box, "no Auto-summon box for a collected pet")
+	assert(not box:GetChecked(), "Auto-summon ticked before anything was picked")
+	box:SetChecked(true)
+	box.__scripts.OnClick(box)
+	tick(0.2)
+	assert(petLoot.sent[#petLoot.sent] == "S:10673", "ticking Auto-summon didn't pick the pet: " .. tostring(petLoot.sent[#petLoot.sent]))
+	assert(autoBox():GetChecked() and textShown("Auto%-summoned"), "the picked pet isn't shown as auto-summoned")
+	box:SetChecked(false)
+	box.__scripts.OnClick(box)
+	tick(0.2)
+	assert(petLoot.sent[#petLoot.sent] == "S:0", "unticking Auto-summon didn't turn it off")
+	assert(not autoBox():GetChecked() and not textShown("Auto%-summoned"), "Auto-summon still on after unticking")
+	-- A realm without mod-pet-loot (or with auto-summon off) never answers: no box.
+	J.autoSummon = nil
+	J.Fire("AUTO_SUMMON")
+	tick(0.2)
+	assert(not autoBox(), "Auto-summon box shown with no answer from the realm")
+	fire("CHAT_MSG_ADDON", "PETLOOT", "A:0", "WHISPER", "Tester")
+	tick(0.2)
 	-- The client renumbered the list since it was read: the summon finds the pet's index afresh.
 	table.insert(companions.CRITTER, 1, { 7380, "Cornish Rex Cat", 10674, "Interface\\Icons\\P", false })
 	called = nil
@@ -994,8 +1194,30 @@ step("pets and toys tabs", function ()
 	assert(petSummon, "no Summon button for a collected pet")
 	petSummon.__scripts.OnClick(petSummon)
 	assert(called == "CRITTER:2", "CallCompanion not called with the pet's current index: " .. tostring(called))
+	local cat = find(function (f) return f.__kind == "Button" and type(rawget(f, "entry")) == "table" and f.entry.id == 10673 and f:IsVisible() end)
+	picked = nil
+	cat.__scripts.OnDragStart(cat)
+	assert(picked == "CRITTER:2", "dragging a pet didn't pick it up by its current index: " .. tostring(picked))
 	table.remove(companions.CRITTER, 1)
 	tick(1)
+	-- A pet the character has that the catalog leaves out (nothing on the realm gives it) is
+	-- listed all the same, unobtainable, with no question to the server about its sources.
+	table.insert(companions.CRITTER, { 16069, "Gurky", 27241, "Interface\\Icons\\P", false })
+	J.Fire("COMPANIONS")
+	tick(1)
+	assert(textShown("^Gurky$"), "an owned pet the catalog lacks isn't listed")
+	assert(textShown("Collected: |cffffffff2|r / 3"), "pet count wrong with an owned pet the catalog lacks")
+	local gurky = find(function (f) return f.__kind == "Button" and type(rawget(f, "entry")) == "table" and f.entry.id == 27241 and f:IsVisible() end)
+	local before = counts.W or 0
+	gurky.__scripts.OnClick(gurky)
+	tick(0.5)
+	assert((counts.W or 0) == before, "sources asked for a pet the catalog lacks")
+	assert(textShown("Nothing on this realm gives it"), "no 'nothing gives it' for a pet the catalog lacks")
+	assert(buttonShown("Summon"), "no Summon button for an owned pet the catalog lacks")
+	table.remove(companions.CRITTER)
+	J.Fire("COMPANIONS")
+	tick(1)
+	assert(not textShown("^Gurky$"), "a pet the character no longer has is still listed")
 	J.OpenSection("toys")
 	tick(1)
 	assert(counts.O and counts.O >= 1, "owned toys not asked")
@@ -1004,6 +1226,8 @@ step("pets and toys tabs", function ()
 	local orb = find(function (f) return f.__kind == "Button" and type(rawget(f, "entry")) == "table" and f.entry.id == 1973 and f:IsVisible() end)
 	orb.__scripts.OnClick(orb)
 	tick(0.2)
+	orb.__scripts.OnDragStart(orb)
+	assert(picked == "item:1973", "dragging a toy didn't pick up its item")
 	assert(buttonShown("Equip"), "no Equip button for a trinket toy in the bags")
 	local use = buttonShown("Equip")
 	assert(use:GetParent() == UIParent, "the secure Use button must not sit inside the journal")
@@ -1180,6 +1404,12 @@ step("lore tab: zones, entries, reading, discovery banner", function ()
 	reply("LN:0:12010:12:2:Marshal Dughan")
 	tick(0.2)
 	assert(JournalLoreBanner:IsShown() and textShown("^Marshal Dughan$"), "discovery banner not shown")
+	-- with DragonUI, its level-up card (no backdrop, the icon ringed) instead of the dialog box
+	if DragonUI then
+		assert(not rawget(JournalLoreBanner, "__backdrop") and JournalLoreBanner.iconBack, "banner not in DragonUI's look")
+	else
+		assert(rawget(JournalLoreBanner, "__backdrop"), "banner lost the stock dialog box")
+	end
 	JournalLoreBanner.__scripts.OnClick(JournalLoreBanner, "LeftButton")
 	tick(1)
 	assert(J.view.section == "lore", "the banner didn't open the Lore tab")
@@ -1261,6 +1491,25 @@ step("another addon's tab", function ()
 	tick(0.5)
 	assert(not textShown("Field Guide here"), "registered panel still shown")
 	assert(J.view.page == "home", "Dungeons tab didn't go home")
+end)
+
+step("DragonUI's Pets & Mounts button opens the journal", function ()
+	assert(type(ToggleCollectionsJournal) == "function", "ToggleCollectionsJournal not defined")
+	JournalFrame:Hide()
+	ToggleCollectionsJournal()
+	tick(1)
+	assert(JournalFrame:IsShown() and (J.view.section == "mounts" or J.view.section == "pets"),
+		"the button didn't open Mounts or Pets: " .. tostring(J.view.section))
+	ToggleCollectionsJournal()
+	assert(not JournalFrame:IsShown(), "a second click didn't close the journal")
+	ToggleCollectionsJournal(2)
+	tick(1)
+	assert(JournalFrame:IsShown() and J.view.section == "pets", "tab 2 didn't open Pets")
+	J.OpenSection("dungeons")
+	ToggleCollectionsJournal()
+	tick(1)
+	assert(J.view.section == "pets", "from Dungeons the button didn't go back to Pets")
+	JournalFrame:Hide()
 end)
 
 step("slash commands", function ()
